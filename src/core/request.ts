@@ -5,14 +5,15 @@ import {
   buildTimeoutError,
   buildAbortError,
   buildCircuitOpenError,
+  buildInvalidUrlError,
 } from './errors.js'
 import { parseResponseBody, buildResponse, parseHeaders } from './response.js'
 import { applyAuth } from '../features/auth.js'
 import { normalizeRetry, shouldRetry, waitForRetry } from '../features/retry.js'
-import { getCacheKey, getFromCache, setInCache } from '../features/cache.js'
+import { getCacheKey, getFromCache, setInCache, buildVaryKey } from '../features/cache.js'
 import { getInFlight, setInFlight } from '../features/dedup.js'
 import { debugRequest, debugResponse, debugError } from '../features/debug.js'
-import { wrapBodyWithUploadProgress } from '../features/progress.js'
+import { wrapBodyWithUploadProgress, serializeFormData } from '../features/progress.js'
 import { checkCircuit, recordSuccess, recordFailure } from '../features/circuitBreaker.js'
 
 function generateId(): string {
@@ -108,6 +109,38 @@ function getCircuitKey(url: string, customKey?: string): string {
   }
 }
 
+// Native fetch options that hurl simply forwards. `httpCache` maps to fetch's `cache`
+// (hurl's own `cache` option is the in-memory cache config, so the names must differ).
+function buildFetchPassthrough(
+  options: HurlRequestOptions,
+  defaults: HurlDefaults
+): Record<string, unknown> {
+  const all: Record<string, unknown> = {
+    credentials: options.credentials ?? defaults.credentials,
+    mode: options.mode ?? defaults.mode,
+    cache: options.httpCache ?? defaults.httpCache,
+    referrer: options.referrer ?? defaults.referrer,
+    referrerPolicy: options.referrerPolicy ?? defaults.referrerPolicy,
+    integrity: options.integrity ?? defaults.integrity,
+    keepalive: options.keepalive ?? defaults.keepalive,
+    priority: options.priority ?? defaults.priority,
+  }
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(all)) {
+    if (v !== undefined) out[k] = v
+  }
+  return out
+}
+
+function withContentType(headers: Record<string, string>, contentType: string): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() !== 'content-type') out[k] = v
+  }
+  if (contentType) out['Content-Type'] = contentType
+  return out
+}
+
 export async function executeRequest<T>(
   url: string,
   options: HurlRequestOptions,
@@ -127,7 +160,12 @@ export async function executeRequest<T>(
   const auth = options.auth ?? defaults.auth
   if (auth) applyAuth(headers, query as Record<string, string>, auth)
 
-  const fullUrl = buildUrl(defaults.baseUrl ?? '', url, Object.keys(query).length > 0 ? query : undefined)
+  let fullUrl: string
+  try {
+    fullUrl = buildUrl(defaults.baseUrl ?? '', url, Object.keys(query).length > 0 ? query : undefined)
+  } catch (err) {
+    throw buildInvalidUrlError((err as Error).message, requestId)
+  }
 
   if (options.proxy ?? defaults.proxy) {
     if (debug) {
@@ -136,10 +174,20 @@ export async function executeRequest<T>(
   }
 
   const cacheConfig = options.cache ?? defaults.cache
-  const shouldCache = !!cacheConfig && !cacheConfig.bypass && method === 'GET'
+  // Streamed bodies are single-use, so they can't be cached.
+  const shouldCache = !!cacheConfig && !cacheConfig.bypass && method === 'GET' && !(options.stream ?? false)
+  const deduplicate = options.deduplicate ?? defaults.deduplicate ?? false
+  const shouldDedupe = deduplicate && method === 'GET'
+
+  // Identity-dependent part of the cache/dedupe key (auth, cookies, credentials mode).
+  const vary =
+    shouldCache || shouldDedupe
+      ? buildVaryKey(headers, auth, options.credentials ?? defaults.credentials)
+      : ''
+  const cacheKey = shouldCache ? getCacheKey(fullUrl, cacheConfig, vary) : ''
+  const dedupeKey = shouldDedupe ? `${fullUrl}\u0000${vary}` : ''
 
   if (shouldCache) {
-    const cacheKey = getCacheKey(fullUrl, cacheConfig)
     const cached = getFromCache(cacheKey)
     if (cached) {
       if (debug) debugResponse(cached)
@@ -147,9 +195,8 @@ export async function executeRequest<T>(
     }
   }
 
-  const deduplicate = options.deduplicate ?? defaults.deduplicate ?? false
-  if (deduplicate && method === 'GET') {
-    const inflight = getInFlight(fullUrl)
+  if (shouldDedupe) {
+    const inflight = getInFlight(dedupeKey)
     if (inflight) return inflight as Promise<HurlResponse<T>>
   }
 
@@ -207,28 +254,35 @@ export async function executeRequest<T>(
 
     try {
       let requestBody = buildBody(options.body)
+      let attemptHeaders = headers
       const onUploadProgress = options.onUploadProgress ?? defaults.onUploadProgress
 
       if (requestBody !== undefined && onUploadProgress) {
-        if (options.body instanceof FormData) {
-          if (debug) {
-            console.warn('[hurl] onUploadProgress is not supported for FormData bodies. Use XMLHttpRequest for FormData upload progress.')
-          }
-        } else {
-          requestBody = wrapBodyWithUploadProgress(
-            requestBody as Exclude<BodyInit, FormData>,
-            onUploadProgress
-          )
+        let source = requestBody
+        if (requestBody instanceof FormData) {
+          // Serialize to a Blob so the size is known; a fresh boundary is generated per attempt.
+          const { blob, contentType } = await serializeFormData(requestBody)
+          attemptHeaders = withContentType(headers, contentType)
+          source = blob
         }
+        requestBody = wrapBodyWithUploadProgress(
+          source as Exclude<BodyInit, FormData>,
+          onUploadProgress
+        )
       }
 
-      const response = await fetch(fullUrl, {
+      const init: Record<string, unknown> = {
+        ...buildFetchPassthrough(options, defaults),
         method,
-        headers,
+        headers: attemptHeaders,
         body: requestBody,
         signal: controller.signal,
         redirect: (options.followRedirects ?? true) ? 'follow' : 'manual',
-      })
+      }
+      // Node (undici) and Chromium require `duplex: 'half'` whenever the body is a stream.
+      if (requestBody instanceof ReadableStream) init.duplex = 'half'
+
+      const response = await fetch(fullUrl, init as RequestInit)
 
       const data = await parseResponseBody(
         response,
@@ -252,7 +306,7 @@ export async function executeRequest<T>(
       const result = buildResponse<T>(data, response, requestId, start)
 
       if (shouldCache && cacheConfig) {
-        setInCache(getCacheKey(fullUrl, cacheConfig), result, cacheConfig)
+        setInCache(cacheKey, result, cacheConfig)
       }
 
       if (debug) debugResponse(result)
@@ -309,8 +363,8 @@ export async function executeRequest<T>(
       )
     : run(0)
 
-  if (deduplicate && method === 'GET') {
-    setInFlight(fullUrl, promise as Promise<HurlResponse>)
+  if (shouldDedupe) {
+    setInFlight(dedupeKey, promise as Promise<HurlResponse>)
   }
 
   return promise

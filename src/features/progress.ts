@@ -72,3 +72,14 @@ export function wrapBodyWithUploadProgress(
     })
   )
 }
+
+/**
+ * Serializes FormData to a Blob so its size is known and upload progress can be reported.
+ * Returns the multipart Content-Type (including the boundary) that must accompany the Blob.
+ * Note: this buffers the whole form in memory, so it is only used when onUploadProgress is set.
+ */
+export async function serializeFormData(form: FormData): Promise<{ blob: Blob; contentType: string }> {
+  const res = new Response(form)
+  const contentType = res.headers.get('content-type') ?? ''
+  return { blob: await res.blob(), contentType }
+}

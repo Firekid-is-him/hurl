@@ -347,7 +347,9 @@ hurl.interceptors.error.clear()
 
 ## Caching
 
-Caching applies to GET requests only. Responses are stored in memory with a TTL in milliseconds.
+Caching applies to GET requests only. Responses are stored in memory with a TTL in milliseconds. Streamed responses (`stream: true`) are never cached.
+
+Cache entries (and in-flight deduplication) are separated per caller identity: the `Authorization`, `Cookie` and `Proxy-Authorization` headers, the API-key header when `auth.type` is `'apikey'`, and the `credentials` mode are part of the key. Two users hitting the same URL with different tokens never share a cached response. Other headers (e.g. trace IDs) do not affect the key. The cache store is shared by all instances.
 
 ```ts
 await hurl.get('/users', { cache: { ttl: 60000 } })
@@ -359,8 +361,8 @@ await hurl.get('/users', { cache: { ttl: 60000, bypass: true } })
 import { clearCache, invalidateCache } from '@firekid/hurl'
 
 clearCache()
-invalidateCache('https://api.example.com/users')
-invalidateCache('all-users')
+invalidateCache('https://api.example.com/users') // removes every identity variant of this URL
+invalidateCache('all-users') // if you used a custom cache key
 ```
 
 ---
@@ -397,6 +399,36 @@ await hurl.get('/large-file', {
   }
 })
 ```
+
+Upload progress works with string, Blob, ArrayBuffer, ReadableStream and `FormData` bodies. A `FormData` body is serialized to a Blob in memory when `onUploadProgress` is set (so the total size is known); without it, the form is streamed by `fetch` as usual.
+
+---
+
+## Native fetch options
+
+These options are forwarded to `fetch` unchanged. Set them per request or in `defaults`; a per-request value wins.
+
+| Option | Forwarded as | Notes |
+|---|---|---|
+| `credentials` | `credentials` | `'include'` for cross-origin cookies, `'omit'` to force-drop them |
+| `mode` | `mode` | `'cors'`, `'no-cors'`, `'same-origin'` |
+| `httpCache` | `cache` | Browser HTTP cache mode. Named `httpCache` because `cache` is hurl's own in-memory cache |
+| `referrer` | `referrer` | |
+| `referrerPolicy` | `referrerPolicy` | |
+| `integrity` | `integrity` | Subresource integrity hash; a mismatch fails the request |
+| `keepalive` | `keepalive` | |
+| `priority` | `priority` | `'high'`, `'low'`, `'auto'`, only where the runtime supports it |
+
+```ts
+const api = hurl.create({ baseUrl: 'https://api.example.com', credentials: 'include' })
+
+await api.get('/me')                               // sends cookies cross-origin
+await api.get('/public', { credentials: 'omit' })  // never sends cookies
+```
+
+`hurl.sse()` forwards `credentials`, `mode`, `referrer` and `referrerPolicy`.
+
+Most of these only change behavior in browsers. Node's `fetch` accepts them but has no cookie jar or CORS.
 
 ---
 
@@ -463,7 +495,7 @@ const adminApi = api.extend({
 
 ## Error Handling
 
-`hurl` throws a `HurlError` on HTTP errors (4xx/5xx), network failures, timeouts, aborts, parse failures, and open circuit breakers. It never resolves silently on bad status codes.
+`hurl` throws a `HurlError` on HTTP errors (4xx/5xx), network failures, timeouts, aborts, parse failures, open circuit breakers, and invalid URLs (an absolute URL that doesn't match `baseUrl`, or a protocol-relative URL). It never resolves silently on bad status codes.
 
 Set `throwOnError: false` to receive 4xx/5xx responses without a throw:
 
@@ -481,7 +513,7 @@ try {
   await hurl.get('/users')
 } catch (err) {
   if (err instanceof HurlError) {
-    err.type        // 'HTTP_ERROR' | 'NETWORK_ERROR' | 'TIMEOUT_ERROR' | 'ABORT_ERROR' | 'PARSE_ERROR' | 'CIRCUIT_OPEN'
+    err.type        // 'HTTP_ERROR' | 'NETWORK_ERROR' | 'TIMEOUT_ERROR' | 'ABORT_ERROR' | 'PARSE_ERROR' | 'CIRCUIT_OPEN' | 'INVALID_URL'
     err.status      // 404
     err.statusText  // 'Not Found'
     err.data        // parsed error response body
@@ -561,6 +593,15 @@ type HurlRequestOptions = {
   debug?: boolean
   requestId?: string
   deduplicate?: boolean
+  // native fetch options (see "Native fetch options")
+  credentials?: 'omit' | 'same-origin' | 'include'
+  mode?: 'cors' | 'no-cors' | 'same-origin'
+  httpCache?: 'default' | 'no-store' | 'reload' | 'no-cache' | 'force-cache' | 'only-if-cached'
+  referrer?: string
+  referrerPolicy?: ReferrerPolicy
+  integrity?: string
+  keepalive?: boolean
+  priority?: 'high' | 'low' | 'auto'
 }
 ```
 
@@ -621,7 +662,7 @@ Exports both ESM (`import`) and CommonJS (`require`).
 | `hurl.interceptors.response.use(fn)` | Register response interceptor |
 | `hurl.interceptors.error.use(fn)` | Register error interceptor |
 | `clearCache()` | Clear in-memory response cache |
-| `invalidateCache(key)` | Invalidate a single cache entry by URL or custom key |
+| `invalidateCache(key)` | Invalidate a URL or custom cache key (all identity variants) |
 | `getCircuitStats(key)` | Get state and failure count for a circuit breaker key |
 
 ---

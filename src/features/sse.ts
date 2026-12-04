@@ -68,12 +68,22 @@ export function executeSSE(url: string, options: SSEOptions, defaults: HurlDefau
     let response: Response
 
     try {
-      response = await fetch(fullUrl, {
+      const init: Record<string, unknown> = {
         method,
         headers,
         body,
         signal: controller.signal,
-      })
+      }
+      const credentials = options.credentials ?? defaults.credentials
+      const mode = options.mode ?? defaults.mode
+      const referrer = options.referrer ?? defaults.referrer
+      const referrerPolicy = options.referrerPolicy ?? defaults.referrerPolicy
+      if (credentials !== undefined) init.credentials = credentials
+      if (mode !== undefined) init.mode = mode
+      if (referrer !== undefined) init.referrer = referrer
+      if (referrerPolicy !== undefined) init.referrerPolicy = referrerPolicy
+
+      response = await fetch(fullUrl, init as RequestInit)
     } catch (err: any) {
       if (err.name === 'AbortError') return
       options.onError?.(err instanceof Error ? err : new Error(String(err)))

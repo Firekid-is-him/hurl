@@ -46,3 +46,7 @@ export function buildCircuitOpenError(key: string, requestId: string) {
     requestId,
   })
 }
+
+export function buildInvalidUrlError(message: string, requestId: string) {
+  return new HurlError({ message, type: 'INVALID_URL', requestId })
+}

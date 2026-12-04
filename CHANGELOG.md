@@ -1,3 +1,19 @@
+## 1.2.1 - 4th December 2026
+
+### Fixed
+- `onUploadProgress` failed with a `NETWORK_ERROR` on Node for every body type, because stream bodies were sent without `duplex: 'half'`. It is now set whenever the body is a stream (this also fixes user-supplied `ReadableStream` bodies).
+- `onUploadProgress` now works with `FormData` bodies (previously silently ignored, contradicting the README). The form is serialized to a Blob in memory so the total is known.
+- Cache and request-deduplication keys now include caller identity (`Authorization`, `Cookie`, `Proxy-Authorization`, the API-key header, and `credentials`). Previously two callers with different auth hitting the same URL shared one cached response, including across instances. `invalidateCache(urlOrKey)` removes all identity variants.
+- Cached response data is cloned on write and on read, so mutating `res.data` no longer corrupts later cache hits (previously only `ArrayBuffer` was protected).
+- `stream: true` responses are no longer cached (a stream can only be read once).
+- An absolute URL that does not match `baseUrl`, or a protocol-relative URL, now rejects with a `HurlError` of type `INVALID_URL` (previously a plain `Error` that bypassed error interceptors).
+
+### Added
+- Native fetch options forwarded as-is, per request or in defaults: `credentials`, `mode`, `referrer`, `referrerPolicy`, `integrity`, `keepalive`, `priority`, and `httpCache` (fetch's `cache`; named differently because `cache` is hurl's in-memory cache config). `hurl.sse()` forwards `credentials`, `mode`, `referrer`, `referrerPolicy`.
+- `INVALID_URL` added to the `HurlErrorType` union.
+
+---
+
 ## 1.1.0 — 2026-04-13
 
 ### Added

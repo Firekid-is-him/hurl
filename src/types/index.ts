@@ -30,6 +30,34 @@ export type CircuitBreakerConfig = {
   fallback?: () => unknown
 }
 
+export type FetchPassthroughOptions = {
+  /** Forwarded to fetch as `credentials`. Required for cross-origin cookies ('include'). */
+  credentials?: 'omit' | 'same-origin' | 'include'
+  /** Forwarded to fetch as `mode`. */
+  mode?: 'cors' | 'no-cors' | 'same-origin'
+  /** Forwarded to fetch as `cache` (browser HTTP cache). Named `httpCache` because `cache` is hurl's own in-memory cache. */
+  httpCache?: 'default' | 'no-store' | 'reload' | 'no-cache' | 'force-cache' | 'only-if-cached'
+  /** Forwarded to fetch as `referrer`. */
+  referrer?: string
+  /** Forwarded to fetch as `referrerPolicy`. */
+  referrerPolicy?:
+    | ''
+    | 'no-referrer'
+    | 'no-referrer-when-downgrade'
+    | 'same-origin'
+    | 'origin'
+    | 'strict-origin'
+    | 'origin-when-cross-origin'
+    | 'strict-origin-when-cross-origin'
+    | 'unsafe-url'
+  /** Forwarded to fetch as `integrity` (subresource integrity hash). */
+  integrity?: string
+  /** Forwarded to fetch as `keepalive`. */
+  keepalive?: boolean
+  /** Forwarded to fetch as `priority` (only honoured where supported). */
+  priority?: 'high' | 'low' | 'auto'
+}
+
 export type ProgressCallback = (e: { loaded: number; total: number; percent: number }) => void
 
 export type SSEEvent = {
@@ -39,7 +67,7 @@ export type SSEEvent = {
   retry?: number
 }
 
-export type SSEOptions = {
+export type SSEOptions = Pick<FetchPassthroughOptions, 'credentials' | 'mode' | 'referrer' | 'referrerPolicy'> & {
   method?: 'GET' | 'POST'
   headers?: Record<string, string>
   body?: unknown
@@ -52,7 +80,7 @@ export type SSEOptions = {
   onDone?: () => void
 }
 
-export type HurlRequestOptions = {
+export type HurlRequestOptions = FetchPassthroughOptions & {
   method?: Method
   headers?: Record<string, string>
   body?: unknown
@@ -108,6 +136,7 @@ export type HurlErrorType =
   | 'ABORT_ERROR'
   | 'PARSE_ERROR'
   | 'CIRCUIT_OPEN'
+  | 'INVALID_URL'
 
 export class HurlError extends Error {
   type: HurlErrorType

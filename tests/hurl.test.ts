@@ -2,7 +2,7 @@
 // What i did is: A properly mocked fetch test suite that guarantees hurl actually behaves as advertised.
 
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import hurl, { HurlError, createInstance, clearCache } from '../src/index'
+import hurl, { HurlError, createInstance, clearCache, invalidateCache } from '../src/index'
 
 // FIX: Added a helper to easily mock fetch responses for robust testing
 const fetchMock = vi.fn()
@@ -251,5 +251,269 @@ describe('hurl', () => {
 
     const fetchArgs = fetchMock.mock.calls[0]
     expect(fetchArgs[1].headers['X-Parent']).toBeUndefined()
+  })
+})
+
+
+// ---------------------------------------------------------------------------
+// Fetch passthrough options, upload progress, identity-aware cache, INVALID_URL
+// ---------------------------------------------------------------------------
+describe('hurl (patches)', () => {
+  const U = 'http://api.test/users'
+  const lastInit = (i = 0) => fetchMock.mock.calls[i][1] as any
+
+  beforeEach(() => {
+    fetchMock.mockReset()
+    clearCache()
+    hurl.defaults.reset()
+    hurl.interceptors.request.clear()
+    hurl.interceptors.response.clear()
+    hurl.interceptors.error.clear()
+    fetchMock.mockImplementation(() => mockResponse({ n: 1 }))
+  })
+
+  describe('fetch passthrough options', () => {
+    it('forwards every native option to fetch', async () => {
+      await hurl.get(U, {
+        credentials: 'include',
+        mode: 'cors',
+        httpCache: 'no-store',
+        referrer: 'http://ref.test/',
+        referrerPolicy: 'no-referrer',
+        integrity: 'sha256-abc',
+        keepalive: true,
+        priority: 'high',
+      })
+      const init = lastInit()
+      expect(init.credentials).toBe('include')
+      expect(init.mode).toBe('cors')
+      expect(init.cache).toBe('no-store')
+      expect(init.referrer).toBe('http://ref.test/')
+      expect(init.referrerPolicy).toBe('no-referrer')
+      expect(init.integrity).toBe('sha256-abc')
+      expect(init.keepalive).toBe(true)
+      expect(init.priority).toBe('high')
+    })
+
+    it('omits options that were not set (no undefined keys)', async () => {
+      await hurl.get(U)
+      const init = lastInit()
+      for (const k of ['credentials', 'mode', 'cache', 'referrer', 'referrerPolicy', 'integrity', 'keepalive', 'priority']) {
+        expect(k in init).toBe(false)
+      }
+    })
+
+    it('per-request value overrides the default; defaults apply otherwise', async () => {
+      hurl.defaults.set({ credentials: 'include' })
+      await hurl.get(U)
+      await hurl.get(U, { credentials: 'omit' })
+      expect(lastInit(0).credentials).toBe('include')
+      expect(lastInit(1).credentials).toBe('omit')
+    })
+
+    it('hurl cache config is NOT forwarded as fetch cache', async () => {
+      await hurl.get(U, { cache: { ttl: 1000 } })
+      expect('cache' in lastInit()).toBe(false)
+    })
+
+    it('credentials / mode are forwarded by sse()', async () => {
+      fetchMock.mockImplementation(() =>
+        Promise.resolve({ ok: false, status: 500, statusText: 'x', headers: new Headers() } as unknown as Response)
+      )
+      await new Promise<void>((resolve) => {
+        hurl.sse(U, {
+          credentials: 'include',
+          mode: 'cors',
+          referrer: 'http://ref.test/',
+          referrerPolicy: 'origin',
+          onMessage: () => {},
+          onError: () => resolve(),
+        })
+      })
+      const init = lastInit()
+      expect(init.credentials).toBe('include')
+      expect(init.mode).toBe('cors')
+      expect(init.referrer).toBe('http://ref.test/')
+      expect(init.referrerPolicy).toBe('origin')
+    })
+  })
+
+  describe('upload progress', () => {
+    async function drain(init: any) {
+      const reader = init.body.getReader()
+      while (!(await reader.read()).done) { /* consume */ }
+    }
+
+    it('sets duplex:half and reports progress for a string body', async () => {
+      fetchMock.mockImplementation(async (_u: string, init: any) => { await drain(init); return mockResponse({ ok: true }) })
+      const events: any[] = []
+      await hurl.post(U, 'x'.repeat(5000), { onUploadProgress: (e) => events.push(e) })
+      expect(lastInit().duplex).toBe('half')
+      expect(events.at(-1)).toEqual({ loaded: 5000, total: 5000, percent: 100 })
+    })
+
+    it('reports progress for a Blob body', async () => {
+      fetchMock.mockImplementation(async (_u: string, init: any) => { await drain(init); return mockResponse({ ok: true }) })
+      const events: any[] = []
+      await hurl.post(U, new Blob([new Uint8Array(7000)]), { onUploadProgress: (e) => events.push(e) })
+      expect(events.at(-1)).toEqual({ loaded: 7000, total: 7000, percent: 100 })
+    })
+
+    it('supports FormData: multipart content-type with boundary, progress reaches 100%', async () => {
+      fetchMock.mockImplementation(async (_u: string, init: any) => { await drain(init); return mockResponse({ ok: true }) })
+      const form = new FormData()
+      form.append('f', new Blob([new Uint8Array(9000)]), 'a.bin')
+      const events: any[] = []
+      await hurl.post(U, form, { onUploadProgress: (e) => events.push(e) })
+      const init = lastInit()
+      expect(init.headers['Content-Type']).toMatch(/^multipart\/form-data; boundary=/)
+      expect(init.duplex).toBe('half')
+      const last = events.at(-1)
+      expect(last.loaded).toBe(last.total)
+      expect(last.total).toBeGreaterThan(9000)
+      expect(last.percent).toBe(100)
+    })
+
+    it('FormData: a user-supplied content-type is replaced by the boundary one (no duplicates)', async () => {
+      fetchMock.mockImplementation(async (_u: string, init: any) => { await drain(init); return mockResponse({ ok: true }) })
+      const form = new FormData(); form.append('k', 'v')
+      await hurl.post(U, form, { headers: { 'content-type': 'multipart/form-data' }, onUploadProgress: () => {} })
+      const keys = Object.keys(lastInit().headers).filter((k) => k.toLowerCase() === 'content-type')
+      expect(keys).toEqual(['Content-Type'])
+    })
+
+    it('without onUploadProgress a FormData body is passed through untouched', async () => {
+      const form = new FormData(); form.append('k', 'v')
+      await hurl.post(U, form)
+      expect(lastInit().body).toBe(form)
+      expect('duplex' in lastInit()).toBe(false)
+    })
+  })
+
+  describe('cache / dedupe identity', () => {
+    it('different Authorization tokens do not share a cache entry', async () => {
+      const a = { auth: { type: 'bearer', token: 'A' } as const, cache: { ttl: 5000 } }
+      const b = { auth: { type: 'bearer', token: 'B' } as const, cache: { ttl: 5000 } }
+      await hurl.get(U, a)
+      const second = await hurl.get(U, b)
+      expect(second.fromCache).toBe(false)
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+      const again = await hurl.get(U, a)
+      expect(again.fromCache).toBe(true)
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+    })
+
+    it('isolation holds across instances (shared store, different auth)', async () => {
+      const alice = createInstance({ auth: { type: 'bearer', token: 'ALICE' } })
+      const bob = createInstance({ auth: { type: 'bearer', token: 'BOB' } })
+      await alice.get(U, { cache: { ttl: 5000 } })
+      const r = await bob.get(U, { cache: { ttl: 5000 } })
+      expect(r.fromCache).toBe(false)
+    })
+
+    it('a custom cache key is still split per identity', async () => {
+      await hurl.get(U, { auth: { type: 'bearer', token: 'A' }, cache: { ttl: 5000, key: 'k' } })
+      const r = await hurl.get(U, { auth: { type: 'bearer', token: 'B' }, cache: { ttl: 5000, key: 'k' } })
+      expect(r.fromCache).toBe(false)
+    })
+
+    it('apikey header and Cookie header split the cache', async () => {
+      await hurl.get(U, { auth: { type: 'apikey', key: 'x-api-key', value: '1' }, cache: { ttl: 5000 } })
+      const k2 = await hurl.get(U, { auth: { type: 'apikey', key: 'x-api-key', value: '2' }, cache: { ttl: 5000 } })
+      expect(k2.fromCache).toBe(false)
+      await hurl.get(U, { headers: { Cookie: 's=1' }, cache: { ttl: 5000 } })
+      const c2 = await hurl.get(U, { headers: { cookie: 's=2' }, cache: { ttl: 5000 } })
+      expect(c2.fromCache).toBe(false)
+    })
+
+    it('credentials mode splits the cache', async () => {
+      await hurl.get(U, { credentials: 'include', cache: { ttl: 5000 } })
+      const r = await hurl.get(U, { credentials: 'omit', cache: { ttl: 5000 } })
+      expect(r.fromCache).toBe(false)
+    })
+
+    it('per-request noise headers (e.g. trace IDs) do NOT defeat caching', async () => {
+      await hurl.get(U, { headers: { 'x-trace-id': '1' }, cache: { ttl: 5000 } })
+      const r = await hurl.get(U, { headers: { 'x-trace-id': '2' }, cache: { ttl: 5000 } })
+      expect(r.fromCache).toBe(true)
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+    })
+
+    it('invalidateCache(url) removes every identity variant', async () => {
+      await hurl.get(U, { auth: { type: 'bearer', token: 'A' }, cache: { ttl: 5000 } })
+      await hurl.get(U, { auth: { type: 'bearer', token: 'B' }, cache: { ttl: 5000 } })
+      invalidateCache(U)
+      const a = await hurl.get(U, { auth: { type: 'bearer', token: 'A' }, cache: { ttl: 5000 } })
+      const b = await hurl.get(U, { auth: { type: 'bearer', token: 'B' }, cache: { ttl: 5000 } })
+      expect(a.fromCache).toBe(false)
+      expect(b.fromCache).toBe(false)
+    })
+
+    it('invalidateCache(customKey) removes every identity variant', async () => {
+      await hurl.get(U, { auth: { type: 'bearer', token: 'A' }, cache: { ttl: 5000, key: 'all-users' } })
+      invalidateCache('all-users')
+      const r = await hurl.get(U, { auth: { type: 'bearer', token: 'A' }, cache: { ttl: 5000, key: 'all-users' } })
+      expect(r.fromCache).toBe(false)
+    })
+
+    it('mutating res.data does not corrupt the cache', async () => {
+      const first: any = await hurl.get(U, { cache: { ttl: 5000 } })
+      first.data.n = 'MUTATED'
+      const second: any = await hurl.get(U, { cache: { ttl: 5000 } })
+      expect(second.fromCache).toBe(true)
+      expect(second.data).toEqual({ n: 1 })
+      second.data.n = 'MUTATED-AGAIN'
+      const third: any = await hurl.get(U, { cache: { ttl: 5000 } })
+      expect(third.data).toEqual({ n: 1 })
+    })
+
+    it('stream:true responses are never cached', async () => {
+      await hurl.get(U, { stream: true, cache: { ttl: 5000 } })
+      await hurl.get(U, { stream: true, cache: { ttl: 5000 } })
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+    })
+
+    it('concurrent GETs with different tokens are not deduplicated', async () => {
+      await Promise.all([
+        hurl.get(U, { deduplicate: true, auth: { type: 'bearer', token: 'A' } }),
+        hurl.get(U, { deduplicate: true, auth: { type: 'bearer', token: 'B' } }),
+      ])
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+    })
+
+    it('concurrent GETs with the same token are still deduplicated', async () => {
+      await Promise.all([
+        hurl.get(U, { deduplicate: true, auth: { type: 'bearer', token: 'A' } }),
+        hurl.get(U, { deduplicate: true, auth: { type: 'bearer', token: 'A' } }),
+      ])
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+    })
+  })
+
+  describe('INVALID_URL', () => {
+    it('baseUrl origin mismatch rejects with a HurlError of type INVALID_URL', async () => {
+      hurl.defaults.set({ baseUrl: 'http://api.test' })
+      const err: any = await hurl.get('http://other.test/x').catch((e) => e)
+      expect(err).toBeInstanceOf(HurlError)
+      expect(err.type).toBe('INVALID_URL')
+      expect(err.message).toMatch(/does not match baseUrl origin/)
+      expect(typeof err.requestId).toBe('string')
+      expect(fetchMock).not.toHaveBeenCalled()
+    })
+
+    it('protocol-relative URLs reject with INVALID_URL', async () => {
+      await expect(hurl.get('//evil.test/x')).rejects.toMatchObject({ type: 'INVALID_URL' })
+    })
+
+    it('is routed through error interceptors', async () => {
+      let seen: string | undefined
+      hurl.interceptors.error.use((e) => { seen = e.type; return e })
+      await expect(hurl.get('//evil.test/x')).rejects.toBeInstanceOf(HurlError)
+      expect(seen).toBe('INVALID_URL')
+    })
+
+    it('is not retried', async () => {
+      await expect(hurl.get('//evil.test/x', { retry: { count: 3, delay: 1 } })).rejects.toMatchObject({ type: 'INVALID_URL', retries: 0 })
+    })
   })
 })
